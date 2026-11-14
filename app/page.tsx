@@ -61,8 +61,7 @@ export default function Home() {
     loadAllData();
   }, []);
 
-  const groups = [...new Set(nav.map((n) => n.group))];
-
+   const groups = Array.from(new Set(nav.map((n) => n.group)));
   // حساب إحصائيات لوحة التحكم من البيانات الحقيقية
   const totalSales = orders.reduce((acc, o) => acc + Number(o.total || 0), 0);
   const totalCollected = orders.reduce((acc, o) => acc + Number(o.amount_paid || 0), 0);
