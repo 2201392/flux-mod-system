@@ -47,7 +47,6 @@ export default function OrdersView({
   const [isCustomOrder, setIsCustomOrder] = useState(false);
   const [notes, setNotes] = useState("");
 
-  // التحقق من صلاحية كود FLUX لحظياً
   const matchedCard = cards.find(
     (c) => c.code.toUpperCase() === promoCode.trim().toUpperCase()
   );
@@ -56,6 +55,20 @@ export default function OrdersView({
   let cardMessage: { type: "ok" | "err"; text: string } | null = null;
 
   if (promoCode.trim() !== "") {
+    const now = new Date();
+    const isNotActiveYet =
+      matchedCard?.activates_at && now < new Date(matchedCard.activates_at);
+    const used = matchedCard?.items_used ?? 0;
+    const maxAllowed = matchedCard?.max_items_allowed ?? 35;
+
+    // التحقق هل العميل استخدم الكارت النهاردة بالفعل
+    const usedToday = orders.some(
+      (o) =>
+        o.customer_id === customerId &&
+        Number(o.discount_total) > 0 &&
+        new Date(o.order_date).toDateString() === now.toDateString()
+    );
+
     if (!matchedCard) {
       cardMessage = { type: "err", text: "كود البطاقة غير موجود في النظام." };
     } else if (!customerId) {
@@ -65,11 +78,26 @@ export default function OrdersView({
         type: "err",
         text: "هذا الكارت مربوط بعميل آخر ولا يمكن استخدامه هنا!",
       };
+    } else if (isNotActiveYet) {
+      cardMessage = {
+        type: "err",
+        text: "البطاقة لا تُفعّل في نفس يوم الإصدار، يبدأ الخصم من الغد.",
+      };
     } else if (
       matchedCard.status !== "active" ||
-      new Date(matchedCard.expires_at) < new Date()
+      new Date(matchedCard.expires_at) < now
     ) {
-      cardMessage = { type: "err", text: "عذراً، صلاحية هذه البطاقة (30 يوم) انتهت." };
+      cardMessage = { type: "err", text: "عذراً، انتهت مدة صلاحية البطاقة (50 يوم)." };
+    } else if (usedToday) {
+      cardMessage = {
+        type: "err",
+        text: "تم استخدام بطاقة الخصم اليوم بالفعل (الحد الأقصى قطعة واحدة يومياً).",
+      };
+    } else if (used >= maxAllowed) {
+      cardMessage = {
+        type: "err",
+        text: `تم استهلاك الحد الأقصى المسموح لهذه البطاقة (${maxAllowed} قطعة).`,
+      };
     } else if (isCustomOrder) {
       cardMessage = {
         type: "err",
@@ -79,7 +107,7 @@ export default function OrdersView({
       discountPercent = 50;
       cardMessage = {
         type: "ok",
-        text: "تم تطبيق خصم FLUX بنجاح (50% على قيمة المنتجات)!",
+        text: `تم تطبيق خصم FLUX (50%)! المتبقي بالكارت: ${maxAllowed - used - 1} قطعة (بحد أقصى قطعة اليوم).`,
       };
     }
   }
@@ -122,13 +150,18 @@ export default function OrdersView({
       return;
     }
 
-    // تسجيل استخدام الكارت في جدول discount_redemptions لو تم تطبيق الخصم
     if (discountPercent > 0 && matchedCard && newOrder) {
       await supabase.from("discount_redemptions").insert({
         card_id: matchedCard.id,
         order_id: newOrder.id,
         discount_amount: discountVal,
       });
+
+      // زيادة عدّاد القطع المستخدمة في البطاقة بمقدار 1
+      await supabase
+        .from("discount_cards")
+        .update({ items_used: (matchedCard.items_used ?? 0) + 1 })
+        .eq("id", matchedCard.id);
     }
 
     setLoading(false);
@@ -148,7 +181,7 @@ export default function OrdersView({
       <div className="panel-head" style={{ flexWrap: "wrap", gap: "12px" }}>
         <div>
           <h3>سجل المبيعات والطلبات ({orders.length})</h3>
-          <p>تسجيل طلبات الأونلاين والفعاليات مع التحقق التلقائي من كروت خصم FLUX</p>
+          <p>تسجيل طلبات الأونلاين والفعاليات مع التحقق التلقائي من كروت FLUX</p>
         </div>
         <button className="primary-btn" onClick={() => setShowModal(true)}>
           <Plus size={16} /> تسجيل طلب جديد
@@ -170,9 +203,9 @@ export default function OrdersView({
                 <th>العميل</th>
                 <th>القناة</th>
                 <th>قبل الخصم</th>
-                <th>الخصم (FLUX)</th>
+                <th>الخصم (50%)</th>
                 <th>الشحن</th>
-                <th>الإجمالي النهائي</th>
+                <th>الإجمالي</th>
                 <th>الحالة</th>
               </tr>
             </thead>
@@ -260,7 +293,7 @@ export default function OrdersView({
 
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
                 <div>
-                  <label>قيمة المنتجات (ج.م) *</label>
+                  <label>قيمة القطعة / المنتجات (ج.م) *</label>
                   <input
                     required
                     type="number"
@@ -286,7 +319,7 @@ export default function OrdersView({
               <input
                 value={promoCode}
                 onChange={(e) => setPromoCode(e.target.value)}
-                placeholder="مثال: FLUX-A1B2"
+                placeholder="مثال: FLUX-1001"
                 style={{ fontFamily: "monospace", direction: "ltr" }}
               />
 
@@ -365,7 +398,7 @@ export default function OrdersView({
               <input
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
-                placeholder="مثال: 2 تيشيرت أوفر سايز مقاس L"
+                placeholder="مثال: 1 مج أو قطعتين"
               />
 
               <button
