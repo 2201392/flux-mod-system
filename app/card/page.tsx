@@ -13,6 +13,8 @@ import {
   Calendar,
   ArrowRight,
   ShieldAlert,
+  XCircle,
+  Lock,
 } from "lucide-react";
 import { supabase } from "../../lib/supabase";
 
@@ -26,6 +28,9 @@ interface CardDetails {
   status: string;
   max_items_allowed: number;
   items_used: number;
+  scan_count?: number;
+  last_scanned_at?: string | null;
+  scan_logs?: string[];
   customers?: {
     full_name: string;
     phone: string | null;
@@ -33,21 +38,28 @@ interface CardDetails {
 }
 
 export default function CardPortalPage() {
-  const [step, setStep] = useState<"scan" | "register" | "dashboard">("scan");
+  const [step, setStep] = useState<"scan" | "register" | "dashboard" | "expired">("scan");
   const [manualCode, setManualCode] = useState("");
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
 
-  // بيانات الكارت الحالي
   const [currentCode, setCurrentCode] = useState("");
   const [cardData, setCardData] = useState<CardDetails | null>(null);
 
-  // بيانات التسجيل لكارت جديد
   const [fullName, setFullName] = useState("");
   const [phone, setPhone] = useState("");
   const [issueDate, setIssueDate] = useState(() => new Date().toISOString().split("T")[0]);
 
   const scannerRef = useRef<Html5QrcodeScanner | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const codeFromUrl = params.get("code");
+    if (codeFromUrl) {
+      handleCheckCode(codeFromUrl);
+    }
+  }, []);
 
   useEffect(() => {
     if (step !== "scan") return;
@@ -61,6 +73,14 @@ export default function CardPortalPage() {
     scanner.render(
       (decodedText) => {
         scanner.clear().catch(() => {});
+        try {
+          const url = new URL(decodedText);
+          const codeParam = url.searchParams.get("code");
+          if (codeParam) {
+            handleCheckCode(codeParam);
+            return;
+          }
+        } catch {}
         handleCheckCode(decodedText);
       },
       () => {}
@@ -72,6 +92,29 @@ export default function CardPortalPage() {
       scanner.clear().catch(() => {});
     };
   }, [step]);
+
+  async function recordScan(card: CardDetails) {
+    const nowIso = new Date().toISOString();
+    const newCount = (card.scan_count ?? 0) + 1;
+    const prevLogs = Array.isArray(card.scan_logs) ? card.scan_logs : [];
+    const updatedLogs = [nowIso, ...prevLogs].slice(0, 50);
+
+    await supabase
+      .from("discount_cards")
+      .update({
+        scan_count: newCount,
+        last_scanned_at: nowIso,
+        scan_logs: updatedLogs,
+      })
+      .eq("id", card.id);
+
+    return {
+      ...card,
+      scan_count: newCount,
+      last_scanned_at: nowIso,
+      scan_logs: updatedLogs,
+    };
+  }
 
   async function handleCheckCode(rawCode: string) {
     const cleanCode = rawCode.trim().toUpperCase();
@@ -94,13 +137,32 @@ export default function CardPortalPage() {
       return;
     }
 
-    if (data && data.customer_id) {
-      // الكارت مسجل بالفعل -> افتح داشبورد العميل
-      setCardData(data as CardDetails);
-      setStep("dashboard");
+    if (data) {
+      const trackedCard = await recordScan(data as CardDetails);
+      setCardData(trackedCard);
+
+      const now = new Date();
+      const isTimeExpired = new Date(trackedCard.expires_at) < now;
+      const isQuotaFinished =
+        (trackedCard.items_used ?? 0) >= (trackedCard.max_items_allowed ?? 35);
+
+      if (
+        trackedCard.status === "expired" ||
+        trackedCard.status === "blocked" ||
+        isTimeExpired ||
+        isQuotaFinished
+      ) {
+        setStep("expired");
+        return;
+      }
+
+      if (trackedCard.customer_id) {
+        setStep("dashboard");
+      } else {
+        setStep("register");
+      }
     } else {
-      // الكارت جديد أو غير مربوط بعميل -> افتح شاشة التسجيل
-      setCardData(data as CardDetails | null);
+      setCardData(null);
       setStep("register");
     }
   }
@@ -142,20 +204,18 @@ export default function CardPortalPage() {
     setErrorMsg("");
 
     try {
-      // 1. تسجيل العميل في جدول customers
       const { data: customer, error: custErr } = await supabase
         .from("customers")
         .insert({
           full_name: fullName.trim(),
           phone: phone.trim(),
-          notes: `تفعيل ذاتي لكارت ${currentCode}`,
+          notes: `تفعيل عبر QR لكارت ${currentCode}`,
         })
         .select("id")
         .single();
 
       if (custErr || !customer) throw new Error(custErr?.message || "فشل تسجيل العميل");
 
-      // 2. حساب التواريخ: التفعيل تاني يوم، والانتهاء بعد 50 يوم من التفعيل
       const issued = new Date(issueDate);
       const activates = new Date(issued);
       activates.setDate(issued.getDate() + 1);
@@ -163,11 +223,10 @@ export default function CardPortalPage() {
       const expires = new Date(activates);
       expires.setDate(activates.getDate() + 50);
 
-      // 3. توليد رقم عشوائي بين 10 و 35 كحد أقصى للقطع خلال الـ 50 يوم
       const randomLimit = Math.floor(Math.random() * (35 - 10 + 1)) + 10;
+      const nowIso = new Date().toISOString();
 
       if (cardData?.id) {
-        // تحديث الكارت لو كان مطبوع ومُدخل مسبقاً بدون عميل
         const { data: updated, error: upErr } = await supabase
           .from("discount_cards")
           .update({
@@ -175,7 +234,7 @@ export default function CardPortalPage() {
             issued_at: issued.toISOString(),
             activates_at: activates.toISOString(),
             expires_at: expires.toISOString(),
-            max_items_allowed: randomLimit,
+            max_items_allowed: cardData.max_items_allowed || randomLimit,
             items_used: 0,
             status: "active",
           })
@@ -186,7 +245,6 @@ export default function CardPortalPage() {
         if (upErr) throw new Error(upErr.message);
         setCardData(updated as CardDetails);
       } else {
-        // إنشاء سجل الكارت وربطه بالعميل لو الكارت بيتفعل لأول مرة
         const campaignId = await ensureCampaignId();
         if (!campaignId) throw new Error("تعذر تهيئة الحملة");
 
@@ -196,11 +254,15 @@ export default function CardPortalPage() {
             campaign_id: campaignId,
             code: currentCode,
             customer_id: customer.id,
+            card_price: 50,
             issued_at: issued.toISOString(),
             activates_at: activates.toISOString(),
             expires_at: expires.toISOString(),
             max_items_allowed: randomLimit,
             items_used: 0,
+            scan_count: 1,
+            last_scanned_at: nowIso,
+            scan_logs: [nowIso],
             status: "active",
           })
           .select("*, customers(full_name, phone)")
@@ -218,12 +280,10 @@ export default function CardPortalPage() {
     }
   }
 
-  // حسابات حالة البطاقة للعرض
   const now = new Date();
   const activatesAt = cardData?.activates_at ? new Date(cardData.activates_at) : now;
   const expiresAt = cardData ? new Date(cardData.expires_at) : now;
   const isPendingTomorrow = now < activatesAt;
-  const isExpired = now > expiresAt || cardData?.status === "expired";
   const daysLeft = Math.max(
     0,
     Math.ceil((expiresAt.getTime() - now.getTime()) / (1000 * 60 * 60 * 24))
@@ -235,7 +295,6 @@ export default function CardPortalPage() {
 
   return (
     <div className="flux-portal" dir="rtl">
-      {/* خلفية متحركة سلسة بهوية FLUX */}
       <div className="flux-bg-glow" />
       <div className="flux-bg-glow second" />
 
@@ -246,7 +305,7 @@ export default function CardPortalPage() {
             <div className="flux-logo-box">F</div>
           </div>
           <h1>FLUX MOD</h1>
-          <p>بوابة تفعيل ومتابعة بطاقات الخصم (50%)</p>
+          {step !== "expired" && <p>بوابة تفعيل ومتابعة بطاقات الخصم (50%)</p>}
         </header>
 
         {errorMsg && (
@@ -256,7 +315,14 @@ export default function CardPortalPage() {
           </div>
         )}
 
-        {/* المرحلة 1: مسح الـ QR Code */}
+        {/* شاشة انتهاء الصلاحية المستقلة */}
+        {step === "expired" && (
+          <div className="flux-expired-screen">
+            <XCircle size={54} color="#f87171" />
+            <h2>الكارت منتهي الصلاحية</h2>
+          </div>
+        )}
+
         {step === "scan" && (
           <div className="flux-section">
             <div className="flux-badge-center">
@@ -289,7 +355,6 @@ export default function CardPortalPage() {
           </div>
         )}
 
-        {/* المرحلة 2: تسجيل بيانات العميل لتفعيل الكارت */}
         {step === "register" && (
           <div className="flux-section">
             <button className="flux-back-btn" onClick={() => setStep("scan")}>
@@ -341,7 +406,6 @@ export default function CardPortalPage() {
           </div>
         )}
 
-        {/* المرحلة 3: لوحة بيانات العميل بعد التفعيل */}
         {step === "dashboard" && cardData && (
           <div className="flux-section">
             <button className="flux-back-btn" onClick={() => setStep("scan")}>
@@ -351,11 +415,9 @@ export default function CardPortalPage() {
             <div className="flux-member-card">
               <div className="member-top">
                 <span className="member-code">{cardData.code}</span>
-                {isExpired ? (
-                  <span className="status-pill expired">منتهية</span>
-                ) : isPendingTomorrow ? (
+                {isPendingTomorrow ? (
                   <span className="status-pill pending">
-                    <Clock size={12} /> تتفعل غداً
+                    <Clock size={12} /> قيد التفعيل (يتفعل غداً)
                   </span>
                 ) : (
                   <span className="status-pill active">
@@ -381,7 +443,7 @@ export default function CardPortalPage() {
                 <Clock size={16} />
                 <span>
                   تم تسجيل بطاقتك بنجاح! يبدأ سريان الخصم غداً الموافق{" "}
-                  <b>{activatesAt.toLocaleDateString("ar-EG")}</b>.
+                  <b>{activatesAt.toLocaleDateString("ar-EG")}</b>، وسيظهر لك عدد القطع المتاح فور التفعيل.
                 </span>
               </div>
             )}
@@ -392,13 +454,25 @@ export default function CardPortalPage() {
                 <strong>50%</strong>
                 <small>نسبة الخصم</small>
               </div>
+
               <div className="flux-stat-box">
-                <UserCheck size={18} color="#3ec99b" />
-                <strong>
-                  {cardData.items_used} / {cardData.max_items_allowed}
-                </strong>
-                <small>القطع المستخدمة (المتبقي {remainingItems})</small>
+                {isPendingTomorrow ? (
+                  <>
+                    <Lock size={18} color="#fbbf24" />
+                    <strong style={{ fontSize: "12px", color: "#fbbf24" }}>مخفي</strong>
+                    <small>يظهر غداً عند التفعيل</small>
+                  </>
+                ) : (
+                  <>
+                    <UserCheck size={18} color="#3ec99b" />
+                    <strong>
+                      {cardData.items_used} / {cardData.max_items_allowed}
+                    </strong>
+                    <small>القطع المستخدمة (المتبقي {remainingItems})</small>
+                  </>
+                )}
               </div>
+
               <div className="flux-stat-box">
                 <Clock size={18} color="#f59e0b" />
                 <strong>{daysLeft} يوم</strong>
@@ -412,20 +486,9 @@ export default function CardPortalPage() {
           </div>
         )}
 
-        <footer>
-            <span>© 2026 FLUX MOD </span>
-            <span>
-              Developed by{" "}
-              <a
-                href="https://www.linkedin.com/in/mariam-mahmoud-mohamed-a913a4283/"
-                target="_blank"
-                rel="noreferrer"
-                className="dev-credit"
-              >
-                Mariam Mahmoud
-              </a>
-            </span>
-          </footer>
+        <footer className="flux-portal-foot">
+          © 2026 FLUX MOD · Developed by <b>Mariam Mahmoud</b>
+        </footer>
       </div>
 
       <style jsx>{`
@@ -519,6 +582,19 @@ export default function CardPortalPage() {
           margin: 4px 0 0;
           font-size: 11px;
           color: #9ba3b8;
+        }
+        .flux-expired-screen {
+          padding: 36px 16px;
+          text-align: center;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 14px;
+        }
+        .flux-expired-screen h2 {
+          margin: 0;
+          font-size: 22px;
+          color: #fca5a5;
         }
         .flux-badge-center {
           display: flex;
@@ -685,7 +761,6 @@ export default function CardPortalPage() {
         }
         .status-pill.active { background: rgba(62, 201, 155, 0.2); color: #3ec99b; }
         .status-pill.pending { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
-        .status-pill.expired { background: rgba(239, 68, 68, 0.2); color: #f87171; }
         .flux-member-card h2 {
           margin: 0 0 8px;
           font-size: 17px;

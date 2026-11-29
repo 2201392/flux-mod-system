@@ -1,6 +1,17 @@
 "use client";
 import { useState } from "react";
-import { Plus, TicketPercent, X, Copy, Check } from "lucide-react";
+import {
+  Plus,
+  TicketPercent,
+  X,
+  Copy,
+  Check,
+  QrCode,
+  ExternalLink,
+  Download,
+  History,
+} from "lucide-react";
+import QRCode from "qrcode";
 import { supabase } from "../lib/supabase";
 import { Customer } from "./CustomersView";
 
@@ -14,6 +25,9 @@ export interface DiscountCard {
   expires_at: string;
   max_items_allowed?: number;
   items_used?: number;
+  scan_count?: number;
+  last_scanned_at?: string | null;
+  scan_logs?: string[];
   status: "active" | "redeemed" | "expired" | "blocked";
   notes: string | null;
   customers?: { full_name: string; phone: string | null } | null;
@@ -37,14 +51,40 @@ export default function DiscountCardsView({
   const [notes, setNotes] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  const [qrModal, setQrModal] = useState<{
+    code: string;
+    dataUrl: string;
+    link: string;
+  } | null>(null);
+
+  const [logsModal, setLogsModal] = useState<DiscountCard | null>(null);
+
   function generateCode() {
     const rand = Math.random().toString(36).substring(2, 6).toUpperCase();
     return `FLUX-${rand}`;
   }
 
+  function getCardPortalUrl(code: string) {
+    const origin =
+      typeof window !== "undefined"
+        ? window.location.origin
+        : "https://flux-mod-system.vercel.app";
+    return `${origin}/card?code=${encodeURIComponent(code)}`;
+  }
+
+  async function openQrModal(code: string) {
+    const link = getCardPortalUrl(code);
+    const dataUrl = await QRCode.toDataURL(link, {
+      width: 320,
+      margin: 2,
+      color: { dark: "#151a2b", light: "#ffffff" },
+    });
+    setQrModal({ code, dataUrl, link });
+  }
+
   function openNewCardModal() {
     setCustomCode(generateCode());
-    setCustomerId(customers[0]?.id || "");
+    setCustomerId("");
     setCardPrice(50);
     setDaysValid(50);
     setNotes("");
@@ -86,10 +126,6 @@ export default function DiscountCardsView({
 
   async function handleIssueCard(e: React.FormEvent) {
     e.preventDefault();
-    if (!customerId) {
-      alert("يرجى اختيار العميل أولاً.");
-      return;
-    }
     setLoading(true);
     const campaignId = await ensureDefaultCampaign();
     if (!campaignId) {
@@ -99,24 +135,26 @@ export default function DiscountCardsView({
 
     const issuedAt = new Date();
     const activatesAt = new Date(issuedAt);
-    activatesAt.setDate(issuedAt.getDate() + 1); // يتفعل تاني يوم
+    activatesAt.setDate(issuedAt.getDate() + 1);
 
     const expiresAt = new Date(activatesAt);
     expiresAt.setDate(activatesAt.getDate() + Number(daysValid));
 
-    // توليد حد أقصى عشوائي بين 10 و 35 قطعة
     const randomLimit = Math.floor(Math.random() * (35 - 10 + 1)) + 10;
+    const finalCode = customCode.trim().toUpperCase();
 
     const { error } = await supabase.from("discount_cards").insert({
       campaign_id: campaignId,
-      code: customCode.trim().toUpperCase(),
-      customer_id: customerId,
+      code: finalCode,
+      customer_id: customerId || null,
       card_price: Number(cardPrice),
       issued_at: issuedAt.toISOString(),
       activates_at: activatesAt.toISOString(),
       expires_at: expiresAt.toISOString(),
       max_items_allowed: randomLimit,
       items_used: 0,
+      scan_count: 0,
+      scan_logs: [],
       status: "active",
       notes: notes.trim() || null,
     });
@@ -128,6 +166,7 @@ export default function DiscountCardsView({
     }
     setShowModal(false);
     onRefresh();
+    openQrModal(finalCode);
   }
 
   function copyCode(id: string, code: string) {
@@ -138,13 +177,15 @@ export default function DiscountCardsView({
 
   function getCardBadge(card: DiscountCard) {
     const now = new Date();
-    const isExpired = new Date(card.expires_at) < now;
+    const isTimeExpired = new Date(card.expires_at) < now;
+    const isQuotaFinished = (card.items_used ?? 0) >= (card.max_items_allowed ?? 35);
     const isPending = card.activates_at && new Date(card.activates_at) > now;
 
+    if (!card.customer_id) return <span className="badge gray">جاهز للمسح (QR)</span>;
     if (card.status === "blocked") return <span className="badge red">موقوف</span>;
-    if (isExpired || card.status === "expired")
+    if (isTimeExpired || isQuotaFinished || card.status === "expired")
       return <span className="badge red">منتهي الصلاحية</span>;
-    if (isPending) return <span className="badge purple">يتفعل غداً</span>;
+    if (isPending) return <span className="badge purple">قيد التفعيل (غداً)</span>;
     return <span className="badge green">نشط (خصم 50%)</span>;
   }
 
@@ -157,10 +198,10 @@ export default function DiscountCardsView({
           <h3>
             بطاقات FLUX 50 ({cards.length}) · إجمالي مبيعات الكروت: {totalCardsRevenue} ج.م
           </h3>
-          <p>سعر البطاقة 50 ج.م — تمنح خصم 50% لمدة 50 يوماً (بحد أقصى قطعة يومياً)</p>
+          <p>تتبع مرات مسح الـ QR بالتاريخ + مرات الاستخدام + حالة التفعيل والانتهاء</p>
         </div>
         <button className="primary-btn" onClick={openNewCardModal}>
-          <Plus size={16} /> إصدار بطاقة (50 ج.م)
+          <Plus size={16} /> إصدار بطاقة + QR Code
         </button>
       </div>
 
@@ -168,7 +209,7 @@ export default function DiscountCardsView({
         <div className="empty-state" style={{ minHeight: "220px" }}>
           <TicketPercent size={30} />
           <b>لا توجد بطاقات خصم مُصدرة بعد</b>
-          <span>أصدر أول بطاقة FLUX بقيمة 50 ج.م واربطها بأحد العملاء.</span>
+          <span>أصدر أول بطاقة FLUX وسيتم توليد QR Code خاص بها جاهز للطباعة والمسح.</span>
         </div>
       ) : (
         <div className="table-wrap">
@@ -177,15 +218,18 @@ export default function DiscountCardsView({
               <tr>
                 <th>كود البطاقة</th>
                 <th>العميل</th>
-                <th>سعر الكارت</th>
-                <th>الاستخدام (الحد العشوائي)</th>
-                <th>تاريخ الانتهاء</th>
-                <th>المتبقي</th>
+                <th>مسح الـ QR</th>
+                <th>الاستخدام (المتبقي)</th>
+                <th>المدة المتبقية</th>
                 <th>الحالة</th>
+                <th>إجراءات</th>
               </tr>
             </thead>
             <tbody>
               {cards.map((card) => {
+                const maxAllowed = card.max_items_allowed ?? 35;
+                const used = card.items_used ?? 0;
+                const remaining = Math.max(0, maxAllowed - used);
                 const diffDays = Math.max(
                   0,
                   Math.ceil(
@@ -211,7 +255,7 @@ export default function DiscountCardsView({
                       </div>
                     </td>
                     <td>
-                      <b>{card.customers?.full_name || "بانتظار التفعيل"}</b>
+                      <b>{card.customers?.full_name || "بانتظار مسح العميل للـ QR"}</b>
                       {card.customers?.phone && (
                         <small style={{ display: "block", color: "var(--muted)", fontSize: "10px" }}>
                           {card.customers.phone}
@@ -219,18 +263,48 @@ export default function DiscountCardsView({
                       )}
                     </td>
                     <td>
-                      <b>{card.card_price ?? 50} ج.م</b>
+                      <button
+                        className="secondary-btn"
+                        style={{ padding: "4px 9px", fontSize: "11px" }}
+                        onClick={() => setLogsModal(card)}
+                        title="عرض سجل تواريخ مسح الـ QR"
+                      >
+                        <History size={13} /> {card.scan_count ?? 0} مرة
+                      </button>
                     </td>
                     <td>
                       <span className="badge gray">
-                        {card.items_used ?? 0} / {card.max_items_allowed ?? 35} قطعة
+                        {used} / {maxAllowed} (متبقي {remaining})
                       </span>
-                    </td>
-                    <td style={{ fontSize: "11px" }}>
-                      {new Date(card.expires_at).toLocaleDateString("ar-EG")}
                     </td>
                     <td style={{ fontSize: "11px", fontWeight: 700 }}>{diffDays} يوم</td>
                     <td>{getCardBadge(card)}</td>
+                    <td>
+                      <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                        <button
+                          className="secondary-btn"
+                          style={{ padding: "6px 10px", fontSize: "11px" }}
+                          onClick={() => openQrModal(card.code)}
+                          title="عرض وتحميل الـ QR Code"
+                        >
+                          <QrCode size={14} /> QR
+                        </button>
+                        <a
+                          href={getCardPortalUrl(card.code)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="secondary-btn"
+                          style={{
+                            padding: "6px 10px",
+                            fontSize: "11px",
+                            textDecoration: "none",
+                          }}
+                          title="فتح صفحة العميل الخاصة بهذا الكارت"
+                        >
+                          <ExternalLink size={14} /> صفحة العميل
+                        </a>
+                      </div>
+                    </td>
                   </tr>
                 );
               })}
@@ -239,26 +313,70 @@ export default function DiscountCardsView({
         </div>
       )}
 
+      {/* نافذة سجل مرات مسح الـ QR Code بالتاريخ */}
+      {logsModal && (
+        <div className="modal-backdrop" onMouseDown={() => setLogsModal(null)}>
+          <div
+            className="modal"
+            style={{ maxWidth: "400px" }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <div>
+                <h2>سجل مسح QR ({logsModal.code})</h2>
+                <p>إجمالي مرات المسح: {logsModal.scan_count ?? 0} مرة</p>
+              </div>
+              <button className="icon-btn" onClick={() => setLogsModal(null)}>
+                <X />
+              </button>
+            </div>
+
+            {!logsModal.scan_logs || logsModal.scan_logs.length === 0 ? (
+              <p style={{ fontSize: "12px", color: "var(--muted)", textAlign: "center", padding: "20px 0" }}>
+                لم يتم مسح هذا الـ QR Code بعد.
+              </p>
+            ) : (
+              <div style={{ maxHeight: "260px", overflowY: "auto", display: "grid", gap: "6px" }}>
+                {logsModal.scan_logs.map((iso, idx) => (
+                  <div
+                    key={idx}
+                    style={{
+                      background: "#f8f9fc",
+                      border: "1px solid var(--line)",
+                      borderRadius: "8px",
+                      padding: "8px 12px",
+                      fontSize: "12px",
+                      display: "flex",
+                      justifyContent: "space-between",
+                    }}
+                  >
+                    <b>مسحة #{(logsModal.scan_logs?.length || 0) - idx}</b>
+                    <span dir="ltr">{new Date(iso).toLocaleString("ar-EG")}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* نافذة إصدار بطاقة جديدة */}
       {showModal && (
         <div className="modal-backdrop" onMouseDown={() => setShowModal(false)}>
           <div className="modal" onMouseDown={(e) => e.stopPropagation()}>
             <div className="modal-head">
               <div>
-                <h2>إصدار بطاقة FLUX (50/50/50)</h2>
-                <p>سعر 50 ج.م · خصم 50% · لمدة 50 يوماً بدءاً من الغد</p>
+                <h2>إصدار بطاقة FLUX + توليد QR Code</h2>
+                <p>يمكنك ترك العميل فارغاً ليقوم العميل بتسجيل بياناته بنفسه عند مسح الـ QR</p>
               </div>
               <button className="icon-btn" onClick={() => setShowModal(false)}>
                 <X />
               </button>
             </div>
             <form onSubmit={handleIssueCard}>
-              <label>اختيار العميل *</label>
-              <select
-                required
-                value={customerId}
-                onChange={(e) => setCustomerId(e.target.value)}
-              >
-                <option value="">-- اختر العميل --</option>
+              <label>العميل (اختياري — يُملأ تلقائياً عند مسح العميل للـ QR)</label>
+              <select value={customerId} onChange={(e) => setCustomerId(e.target.value)}>
+                <option value="">-- كارت غير مربوط (يُسجّله العميل عبر الـ QR) --</option>
                 {customers.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.full_name} {c.phone ? `(${c.phone})` : ""}
@@ -310,7 +428,7 @@ export default function DiscountCardsView({
               <input
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
-                placeholder="مثال: تم تحصيل 50 ج.م كاش"
+                placeholder="مثال: دفعة كروت رقم 1"
               />
 
               <button
@@ -319,9 +437,78 @@ export default function DiscountCardsView({
                 className="primary-btn full"
                 style={{ marginTop: "18px" }}
               >
-                {loading ? "جاري الإصدار..." : "إصدار البطاقة وتفعيلها غداً"}
+                {loading ? "جاري الإصدار..." : "إصدار البطاقة وتوليد QR Code"}
               </button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* نافذة عرض وتحميل الـ QR Code */}
+      {qrModal && (
+        <div className="modal-backdrop" onMouseDown={() => setQrModal(null)}>
+          <div
+            className="modal"
+            style={{ maxWidth: "380px", textAlign: "center" }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <div style={{ textAlign: "right" }}>
+                <h2>QR Code بطاقة {qrModal.code}</h2>
+                <p>يمسحه العميل بكاميرا الموبايل للتسجيل والمتابعة</p>
+              </div>
+              <button className="icon-btn" onClick={() => setQrModal(null)}>
+                <X />
+              </button>
+            </div>
+
+            <div
+              style={{
+                background: "#fff",
+                padding: "16px",
+                borderRadius: "14px",
+                border: "1px solid var(--line)",
+                display: "inline-block",
+                margin: "10px auto",
+              }}
+            >
+              <img
+                src={qrModal.dataUrl}
+                alt={`QR ${qrModal.code}`}
+                style={{ width: "220px", height: "220px", display: "block" }}
+              />
+              <strong
+                style={{
+                  display: "block",
+                  marginTop: "8px",
+                  fontFamily: "monospace",
+                  fontSize: "15px",
+                  letterSpacing: "1px",
+                }}
+              >
+                {qrModal.code}
+              </strong>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px", marginTop: "12px" }}>
+              <a
+                href={qrModal.dataUrl}
+                download={`${qrModal.code}-QR.png`}
+                className="primary-btn"
+                style={{ textDecoration: "none", justifyContent: "center" }}
+              >
+                <Download size={15} /> تحميل الصورة
+              </a>
+              <a
+                href={qrModal.link}
+                target="_blank"
+                rel="noreferrer"
+                className="secondary-btn"
+                style={{ textDecoration: "none", justifyContent: "center" }}
+              >
+                <ExternalLink size={15} /> فتح صفحة العميل
+              </a>
+            </div>
           </div>
         </div>
       )}
