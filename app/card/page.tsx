@@ -486,9 +486,20 @@ export default function CardPortalPage() {
           </div>
         )}
 
-        <footer className="flux-portal-foot">
-          © 2026 FLUX MOD · Developed by <b>Mariam Mahmoud</b>
-        </footer>
+        <footer>
+            <span>© 2026 FLUX MOD </span>
+            <span>
+              Developed by{" "}
+              <a
+                href="https://www.linkedin.com/in/mariam-mahmoud-mohamed-a913a4283/"
+                target="_blank"
+                rel="noreferrer"
+                className="dev-credit"
+              >
+                Mariam Mahmoud
+              </a>
+            </span>
+          </footer>
       </div>
 
       <style jsx>{`

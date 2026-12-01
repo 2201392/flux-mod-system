@@ -10,8 +10,12 @@ import {
   ExternalLink,
   Download,
   History,
+  Layers,
+  Printer,
+  Archive,
 } from "lucide-react";
 import QRCode from "qrcode";
+import JSZip from "jszip";
 import { supabase } from "../lib/supabase";
 import { Customer } from "./CustomersView";
 
@@ -43,13 +47,22 @@ export default function DiscountCardsView({
   onRefresh: () => void;
 }) {
   const [showModal, setShowModal] = useState(false);
+  const [showBulkModal, setShowBulkModal] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState("");
+
+  // حقول الكارت الفردي
   const [customerId, setCustomerId] = useState("");
   const [customCode, setCustomCode] = useState("");
   const [cardPrice, setCardPrice] = useState(50);
   const [daysValid, setDaysValid] = useState(50);
   const [notes, setNotes] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // حقول التوليد الجماعي
+  const [bulkCount, setBulkCount] = useState(50);
+  const [bulkPrefix, setBulkPrefix] = useState("FLUX");
+  const [bulkNotes, setBulkNotes] = useState("دفعة طباعة");
 
   const [qrModal, setQrModal] = useState<{
     code: string;
@@ -59,9 +72,13 @@ export default function DiscountCardsView({
 
   const [logsModal, setLogsModal] = useState<DiscountCard | null>(null);
 
-  function generateCode() {
-    const rand = Math.random().toString(36).substring(2, 6).toUpperCase();
-    return `FLUX-${rand}`;
+  function generateCode(prefix = "FLUX") {
+    const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let rand = "";
+    for (let i = 0; i < 6; i++) {
+      rand += chars.charAt(Math.floor(Math.random() * chars.length));
+    }
+    return `${prefix.toUpperCase()}-${rand}`;
   }
 
   function getCardPortalUrl(code: string) {
@@ -124,6 +141,7 @@ export default function DiscountCardsView({
     return created.id;
   }
 
+  // إصدار كارت فردي
   async function handleIssueCard(e: React.FormEvent) {
     e.preventDefault();
     setLoading(true);
@@ -169,6 +187,186 @@ export default function DiscountCardsView({
     openQrModal(finalCode);
   }
 
+  // التوليد الجماعي لـ N كارت بأكواد عشوائية مختلفة
+  async function handleBulkGenerate(e: React.FormEvent) {
+    e.preventDefault();
+    const count = Math.min(Math.max(1, Number(bulkCount)), 2000);
+    setLoading(true);
+    setBulkProgress("جاري تجهيز الحملة...");
+
+    const campaignId = await ensureDefaultCampaign();
+    if (!campaignId) {
+      setLoading(false);
+      setBulkProgress("");
+      return;
+    }
+
+    const existingCodes = new Set(cards.map((c) => c.code.toUpperCase()));
+    const newRecords: any[] = [];
+
+    const issuedAt = new Date();
+    const activatesAt = new Date(issuedAt);
+    activatesAt.setDate(issuedAt.getDate() + 1);
+
+    const expiresAt = new Date(activatesAt);
+    expiresAt.setDate(activatesAt.getDate() + 50);
+
+    while (newRecords.length < count) {
+      const code = generateCode(bulkPrefix.trim() || "FLUX");
+      if (existingCodes.has(code)) continue;
+      existingCodes.add(code);
+
+      const randomLimit = Math.floor(Math.random() * (35 - 10 + 1)) + 10;
+
+      newRecords.push({
+        campaign_id: campaignId,
+        code,
+        customer_id: null,
+        card_price: 50,
+        issued_at: issuedAt.toISOString(),
+        activates_at: activatesAt.toISOString(),
+        expires_at: expiresAt.toISOString(),
+        max_items_allowed: randomLimit,
+        items_used: 0,
+        scan_count: 0,
+        scan_logs: [],
+        status: "active",
+        notes: bulkNotes.trim() || null,
+      });
+    }
+
+    // إدخال البيانات على دفعات (كل دفعة 250 كارت) لضمان السرعة وعدم التحميل الزائد
+    const batchSize = 250;
+    for (let i = 0; i < newRecords.length; i += batchSize) {
+      const chunk = newRecords.slice(i, i + batchSize);
+      setBulkProgress(`جاري حفظ ${Math.min(i + batchSize, count)} من ${count} كارت...`);
+      const { error } = await supabase.from("discount_cards").insert(chunk);
+      if (error) {
+        setLoading(false);
+        setBulkProgress("");
+        alert("حدث خطأ أثناء التوليد: " + error.message);
+        return;
+      }
+    }
+
+    setLoading(false);
+    setBulkProgress("");
+    setShowBulkModal(false);
+    onRefresh();
+    alert(`تم توليد ${count} بطاقة بأكواد QR مختلفة بنجاح!`);
+  }
+
+  // تنزيل جميع صور الـ QR للكروت غير المفعلة في ملف ZIP واحد للمطبعة
+  async function handleDownloadAllQrZip() {
+    const targetCards = cards.filter((c) => !c.customer_id);
+    const listToExport = targetCards.length > 0 ? targetCards : cards;
+
+    if (listToExport.length === 0) {
+      alert("لا توجد بطاقات لتصديرها.");
+      return;
+    }
+
+    setLoading(true);
+    setBulkProgress(`جاري تجهيز ملف ZIP لـ ${listToExport.length} صورة QR...`);
+
+    try {
+      const zip = new JSZip();
+      const folder = zip.folder("FLUX-MOD-QRCodes");
+
+      for (let i = 0; i < listToExport.length; i++) {
+        const card = listToExport[i];
+        const link = getCardPortalUrl(card.code);
+        const dataUrl = await QRCode.toDataURL(link, {
+          width: 400,
+          margin: 2,
+          color: { dark: "#151a2b", light: "#ffffff" },
+        });
+        const base64Data = dataUrl.split(",")[1];
+        folder?.file(`${card.code}.png`, base64Data, { base64: true });
+      }
+
+      const blob = await zip.generateAsync({ type: "blob" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `FLUX-QRCodes-${listToExport.length}.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err: any) {
+      alert("خطأ أثناء إنشاء ملف ZIP: " + err.message);
+    } finally {
+      setLoading(false);
+      setBulkProgress("");
+    }
+  }
+
+  // فتح صفحة طباعة شبكة QR Codes جاهزة (Save as PDF / Print)
+  async function handlePrintSheet() {
+    const targetCards = cards.filter((c) => !c.customer_id);
+    const listToPrint = targetCards.length > 0 ? targetCards : cards;
+
+    if (listToPrint.length === 0) {
+      alert("لا توجد بطاقات للطباعة.");
+      return;
+    }
+
+    setLoading(true);
+    setBulkProgress(`جاري تجهيز صفحة الطباعة لـ ${listToPrint.length} كارت...`);
+
+    try {
+      const itemsHtml: string[] = [];
+      for (const card of listToPrint) {
+        const link = getCardPortalUrl(card.code);
+        const dataUrl = await QRCode.toDataURL(link, {
+          width: 240,
+          margin: 1,
+          color: { dark: "#151a2b", light: "#ffffff" },
+        });
+        itemsHtml.push(`
+          <div class="qr-item">
+            <img src="${dataUrl}" alt="${card.code}" />
+            <div class="code">${card.code}</div>
+            <div class="brand">FLUX MOD · 50% OFF</div>
+          </div>
+        `);
+      }
+
+      const printWin = window.open("", "_blank");
+      if (printWin) {
+        printWin.document.write(`
+          <html dir="rtl">
+            <head>
+              <title>طباعة كروت FLUX MOD (${listToPrint.length} كارت)</title>
+              <style>
+                body { font-family: sans-serif; padding: 16px; background: #fff; }
+                .top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; border-bottom: 1px solid #ddd; padding-bottom: 10px; }
+                .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+                .qr-item { border: 1px dashed #bbb; border-radius: 10px; padding: 12px; text-align: center; page-break-inside: avoid; }
+                .qr-item img { width: 140px; height: 140px; }
+                .code { font-family: monospace; font-weight: 800; font-size: 14px; margin-top: 6px; letter-spacing: 1px; }
+                .brand { font-size: 10px; color: #555; margin-top: 2px; }
+                @media print { .no-print { display: none; } }
+              </style>
+            </head>
+            <body>
+              <div class="top-bar no-print">
+                <b>جاهز للطباعة (${listToPrint.length} بطاقة FLUX MOD)</b>
+                <button onclick="window.print()" style="padding: 8px 18px; background: #7464ed; color: #fff; border: 0; border-radius: 8px; font-weight: bold; cursor: pointer;">
+                  طباعة / حفظ PDF
+                </button>
+              </div>
+              <div class="grid">${itemsHtml.join("")}</div>
+            </body>
+          </html>
+        `);
+        printWin.document.close();
+      }
+    } finally {
+      setLoading(false);
+      setBulkProgress("");
+    }
+  }
+
   function copyCode(id: string, code: string) {
     navigator.clipboard.writeText(code);
     setCopiedId(id);
@@ -196,20 +394,61 @@ export default function DiscountCardsView({
       <div className="panel-head" style={{ flexWrap: "wrap", gap: "12px" }}>
         <div>
           <h3>
-            بطاقات FLUX 50 ({cards.length}) · إجمالي مبيعات الكروت: {totalCardsRevenue} ج.م
+            بطاقات FLUX 50 ({cards.length}) · إجمالي قيمة الكروت: {totalCardsRevenue} ج.م
           </h3>
-          <p>تتبع مرات مسح الـ QR بالتاريخ + مرات الاستخدام + حالة التفعيل والانتهاء</p>
+          <p>توليد دفعات كروت بأكواد QR مختلفة للطباعة + تتبع المسح والاستخدام</p>
         </div>
-        <button className="primary-btn" onClick={openNewCardModal}>
-          <Plus size={16} /> إصدار بطاقة + QR Code
-        </button>
+        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+          <button
+            className="secondary-btn"
+            onClick={() => setShowBulkModal(true)}
+            disabled={loading}
+          >
+            <Layers size={15} /> توليد دفعة كروت (100 / 1000...)
+          </button>
+          <button
+            className="secondary-btn"
+            onClick={handleDownloadAllQrZip}
+            disabled={loading || cards.length === 0}
+            title="تنزيل جميع صور الـ QR Codes في ملف مضغوط ZIP للمطبعة"
+          >
+            <Archive size={15} /> تنزيل الكل ZIP
+          </button>
+          <button
+            className="secondary-btn"
+            onClick={handlePrintSheet}
+            disabled={loading || cards.length === 0}
+            title="عرض صفحة طباعة أو حفظ PDF لكل الـ QR Codes"
+          >
+            <Printer size={15} /> طباعة الكل PDF
+          </button>
+          <button className="primary-btn" onClick={openNewCardModal} disabled={loading}>
+            <Plus size={16} /> كارت واحد
+          </button>
+        </div>
       </div>
+
+      {bulkProgress && (
+        <div
+          style={{
+            background: "#f1effd",
+            color: "#5342d6",
+            padding: "10px 14px",
+            borderRadius: "10px",
+            fontSize: "12px",
+            fontWeight: 700,
+            marginBottom: "14px",
+          }}
+        >
+          ⏳ {bulkProgress}
+        </div>
+      )}
 
       {cards.length === 0 ? (
         <div className="empty-state" style={{ minHeight: "220px" }}>
           <TicketPercent size={30} />
           <b>لا توجد بطاقات خصم مُصدرة بعد</b>
-          <span>أصدر أول بطاقة FLUX وسيتم توليد QR Code خاص بها جاهز للطباعة والمسح.</span>
+          <span>اضغط على &quot;توليد دفعة كروت&quot; لإصدار أي عدد (مثل 1000 كارت) بأكواد QR مختلفة للطباعة.</span>
         </div>
       ) : (
         <div className="table-wrap">
@@ -313,6 +552,73 @@ export default function DiscountCardsView({
         </div>
       )}
 
+      {/* نافذة التوليد الجماعي (100 / 500 / 1000 كارت) */}
+      {showBulkModal && (
+        <div className="modal-backdrop" onMouseDown={() => !loading && setShowBulkModal(false)}>
+          <div className="modal" onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal-head">
+              <div>
+                <h2>توليد دفعة كروت بأكواد QR مختلفة</h2>
+                <p>سيقوم السيستم بتوليد العدد المطلوب بأكواد عشوائية فريدة جاهزة للطباعة</p>
+              </div>
+              <button className="icon-btn" onClick={() => !loading && setShowBulkModal(false)}>
+                <X />
+              </button>
+            </div>
+            <form onSubmit={handleBulkGenerate}>
+              <label>عدد الكروت المطلوب توليدها (مثلاً: 100 أو 500 أو 1000) *</label>
+              <input
+                required
+                type="number"
+                min="1"
+                max="2000"
+                value={bulkCount}
+                onChange={(e) => setBulkCount(Number(e.target.value))}
+              />
+
+              <div style={{ display: "flex", gap: "6px", marginTop: "8px" }}>
+                {[50, 100, 500, 1000].map((num) => (
+                  <button
+                    key={num}
+                    type="button"
+                    className="secondary-btn"
+                    style={{ padding: "5px 10px", fontSize: "11px" }}
+                    onClick={() => setBulkCount(num)}
+                  >
+                    {num} كارت
+                  </button>
+                ))}
+              </div>
+
+              <label>بادئة الكود (Prefix)</label>
+              <input
+                required
+                value={bulkPrefix}
+                onChange={(e) => setBulkPrefix(e.target.value)}
+                placeholder="FLUX"
+                style={{ fontFamily: "monospace", direction: "ltr" }}
+              />
+
+              <label>ملاحظة الدفعة</label>
+              <input
+                value={bulkNotes}
+                onChange={(e) => setBulkNotes(e.target.value)}
+                placeholder="مثال: طبعة نوفمبر 2026"
+              />
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="primary-btn full"
+                style={{ marginTop: "18px" }}
+              >
+                {loading ? bulkProgress || "جاري التوليد..." : `توليد ${bulkCount} بطاقة بـ QR مختلف`}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* نافذة سجل مرات مسح الـ QR Code بالتاريخ */}
       {logsModal && (
         <div className="modal-backdrop" onMouseDown={() => setLogsModal(null)}>
@@ -360,7 +666,7 @@ export default function DiscountCardsView({
         </div>
       )}
 
-      {/* نافذة إصدار بطاقة جديدة */}
+      {/* نافذة إصدار بطاقة فردية */}
       {showModal && (
         <div className="modal-backdrop" onMouseDown={() => setShowModal(false)}>
           <div className="modal" onMouseDown={(e) => e.stopPropagation()}>
@@ -444,7 +750,7 @@ export default function DiscountCardsView({
         </div>
       )}
 
-      {/* نافذة عرض وتحميل الـ QR Code */}
+      {/* نافذة عرض وتحميل الـ QR Code الفردي */}
       {qrModal && (
         <div className="modal-backdrop" onMouseDown={() => setQrModal(null)}>
           <div

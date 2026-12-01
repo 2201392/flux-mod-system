@@ -47,15 +47,17 @@ export default function Home() {
 
   async function loadAllData() {
     const [custRes, cardsRes, ordersRes] = await Promise.all([
-      supabase.from("customers").select("*").order("created_at", { ascending: false }),
+      supabase.from("customers").select("*").order("created_at", { ascending: false }).limit(5000),
       supabase
         .from("discount_cards")
         .select("*, customers(full_name, phone)")
-        .order("created_at", { ascending: false }),
+        .order("created_at", { ascending: false })
+        .limit(5000),
       supabase
         .from("orders")
         .select("*, customers(full_name, phone)")
-        .order("order_date", { ascending: false }),
+        .order("order_date", { ascending: false })
+        .limit(5000),
     ]);
 
     if (custRes.data) setCustomers(custRes.data as Customer[]);
@@ -128,7 +130,7 @@ export default function Home() {
     const isExpired = new Date(c.expires_at) < now;
     const remaining = (c.max_items_allowed ?? 35) - (c.items_used ?? 0);
 
-    if (isPending) {
+    if (isPending && c.customer_id) {
       notifications.push({
         id: `pending-${c.id}`,
         title: `بطاقة بانتظار التفعيل غداً (${c.code})`,
@@ -136,7 +138,7 @@ export default function Home() {
         targetTab: "الخصومات والكروت",
         type: "info",
       });
-    } else if (isExpired) {
+    } else if (isExpired && c.customer_id) {
       notifications.push({
         id: `exp-${c.id}`,
         title: `انتهت صلاحية البطاقة (${c.code})`,
@@ -144,7 +146,7 @@ export default function Home() {
         targetTab: "الخصومات والكروت",
         type: "warn",
       });
-    } else if (remaining <= 2) {
+    } else if (remaining <= 2 && c.customer_id) {
       notifications.push({
         id: `low-${c.id}`,
         title: `البطاقة (${c.code}) أوشكت على الانتهاء`,
@@ -323,7 +325,7 @@ export default function Home() {
                       لا توجد إشعارات أو تنبيهات جديدة حالياً.
                     </div>
                   ) : (
-                    notifications.map((n) => (
+                    notifications.slice(0, 20).map((n) => (
                       <div
                         key={n.id}
                         onClick={() => {
@@ -585,7 +587,7 @@ export default function Home() {
                 </p>
               ) : (
                 <div style={{ display: "grid", gap: "8px" }}>
-                  {matchedCards.map((c) => (
+                  {matchedCards.slice(0, 20).map((c) => (
                     <button
                       key={c.id}
                       className="secondary-btn"
@@ -603,7 +605,7 @@ export default function Home() {
                     </button>
                   ))}
 
-                  {matchedCustomers.map((c) => (
+                  {matchedCustomers.slice(0, 20).map((c) => (
                     <button
                       key={c.id}
                       className="secondary-btn"
@@ -621,7 +623,7 @@ export default function Home() {
                     </button>
                   ))}
 
-                  {matchedOrders.map((o) => (
+                  {matchedOrders.slice(0, 20).map((o) => (
                     <button
                       key={o.id}
                       className="secondary-btn"
